@@ -1,43 +1,64 @@
 import numpy as np
-import pandas as pd 
-import torch.nn as nn
-import torch, os, sys
+import pandas as pd
 from pathlib import Path
-base_path = Path.cwd().parents[0]
 
+# Every function expects a long-format df, sorted by ["Name", "Date"] with a clean
+# RangeIndex (load_data does this). Every rolling/ewm/shift runs per ticker.
 
-def load_data(data_path: Path):
-    main_df = pd.DataFrame()
-    for csv_path in data_path.iterdir():
+#############################
+# DATA FUNCTIONS
+#############################
+
+def load_data(data_path: Path) -> pd.DataFrame:
+    frames = []
+    for csv_path in sorted(Path(data_path).iterdir()):
         df = pd.read_csv(csv_path)
-        df["Available"] = df[["Open","High","Low","Close","Volume"]].notna().all(axis=1)
+        df["Date"] = pd.to_datetime(df["Date"])
+        df["Available"] = df[["Open", "High", "Low", "Close", "Volume"]].notna().all(axis=1)
         df["Name"] = csv_path.stem
-        main_df = pd.concat([main_df, df], ignore_index=True)
-    return main_df
+        frames.append(df)
+    main_df = pd.concat(frames, ignore_index=True)          # concat once, not in the loop
+    return main_df.sort_values(["Name", "Date"]).reset_index(drop=True)
+
+
+def _by(df: pd.DataFrame, s: pd.Series, fn):
+    """Apply fn to series s separately for each ticker; result aligns with df's index."""
+    return s.groupby(df["Name"]).transform(fn)
+
+
+def _safe(s: pd.Series) -> pd.Series:
+    return s.replace([np.inf, -np.inf], np.nan)
+
 
 ######################
 # Trend Indicators
 ######################
-def SMA(df: pd.DataFrame, numbers: list):
+
+def SMA(df: pd.DataFrame, numbers: list) -> pd.DataFrame:
     for x in numbers:
-        df[f"sma_{x}"] = (
-            df.groupby("Name")["Close"]
-            .rolling(window=x)
-            .sum()
-            .reset_index(level=0, drop=True) / x)
+        df[f"sma_{x}"] = _by(df, df["Close"], lambda s: s.rolling(x).mean())
     return df
 
-def EMA_RATIO(df:pd.DataFrame, short:int, long:int):
-    df[f"EMA_{short}"] = (df.groupby('Name')['Close']
-                        .ewm(span=short).mean()
-                        .reset_index(level=0, drop=True))
-    df[f"EMA_{long}"] = (df.groupby('Name')['Close']
-                                .ewm(span=long).mean()
-                                .reset_index(level=0, drop=True))
-    
-    df[f"ema_ratio"] = df[f"EMA_{short}"] / df[f"EMA_{long}"]
-    df.drop(columns=[f"EMA_{short}", f"EMA_{long}"], inplace=True)
+
+def SMA_RATIO(df: pd.DataFrame, short: int = 10, long: int = 50) -> pd.DataFrame:
+    s = _by(df, df["Close"], lambda s: s.rolling(short).mean())
+    l = _by(df, df["Close"], lambda s: s.rolling(long).mean())
+    df[f"sma_ratio_{short}_{long}"] = s / l - 1
     return df
+
+
+def PRICE_VS_SMA(df: pd.DataFrame, length: int = 200) -> pd.DataFrame:
+    sma = _by(df, df["Close"], lambda s: s.rolling(length).mean())
+    df[f"dist_sma_{length}"] = df["Close"] / sma - 1
+    return df
+
+
+def EMA_RATIO(df: pd.DataFrame, short: int = 12, long: int = 26) -> pd.DataFrame:
+    e_s = _by(df, df["Close"], lambda s: s.ewm(span=short, adjust=False).mean())
+    e_l = _by(df, df["Close"], lambda s: s.ewm(span=long, adjust=False).mean())
+    df["ema_ratio"] = e_s / e_l - 1
+    return df
+
 
 def ADX(df: pd.DataFrame, length: int = 14, group_col: str = "Name") -> pd.DataFrame:
     def _adx_single(g: pd.DataFrame) -> pd.DataFrame:
@@ -47,9 +68,7 @@ def ADX(df: pd.DataFrame, length: int = 14, group_col: str = "Name") -> pd.DataF
         down_move = l.shift(1) - l
         plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
         minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
-
         tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-
         a = 1 / length
         atr = tr.ewm(alpha=a, adjust=False, min_periods=length).mean()
         plus_di = 100 * pd.Series(plus_dm, index=g.index).ewm(alpha=a, adjust=False, min_periods=length).mean() / atr
@@ -58,280 +77,142 @@ def ADX(df: pd.DataFrame, length: int = 14, group_col: str = "Name") -> pd.DataF
         adx = dx.ewm(alpha=a, adjust=False, min_periods=length).mean()
         return pd.DataFrame({"adx": adx / 100,
                              "adx_dir": (plus_di - minus_di) / 100}, index=g.index)
-
-    df = df.sort_values([group_col, "Date"]).reset_index(drop=True)
-    res = (df.groupby(group_col, group_keys=False)[["High", "Low", "Close"]]
-             .apply(_adx_single))
+    res = df.groupby(group_col, group_keys=False)[["High", "Low", "Close"]].apply(_adx_single)
     df[["adx", "adx_dir"]] = res
     return df
 
-def AROON(df:pd.DataFrame, length:int = 25):
-    df["min_aroon_x"] = df.groupby('Name').rolling(window=length).apply(np.argmin)+1
-    df["max_aroon_x"] = df.groupby('Name').rolling(window=length).apply(np.argmax)+1
-    df["aroon_up"] = (length-df["max_aroon_x"])/length
-    df["aroon_down"] = (length-df["min_aroon_x"])/length
-    df.drop(columns=['max_aroon_x', 'min_aroon_x'], inplace=True)    
+
+def AROON(df: pd.DataFrame, length: int = 25) -> pd.DataFrame:
+    # position of the highest / lowest close inside the window (0 = oldest, length-1 = today)
+    pos_max = _by(df, df["Close"], lambda s: s.rolling(length).apply(np.argmax, raw=True))
+    pos_min = _by(df, df["Close"], lambda s: s.rolling(length).apply(np.argmin, raw=True))
+    df["aroon_up"] = (pos_max + 1) / length        # 1.0 = new high today
+    df["aroon_down"] = (pos_min + 1) / length      # 1.0 = new low today
+    df["aroon_osc"] = df["aroon_up"] - df["aroon_down"]
+    return df
+
 
 ######################
-# Momentum-Indicators
+# Momentum Indicators
 ######################
 
-def RSI(df:pd.DataFrame, length:int = 14):
+def RSI(df: pd.DataFrame, length: int = 14) -> pd.DataFrame:
     delta = df.groupby("Name")["Close"].diff()
     gain = delta.clip(lower=0)
     loss = (-delta).clip(lower=0)
-    avg_gain = gain.ewm(alpha=1/length, adjust=False, min_periods=length).mean()
-    avg_loss = loss.ewm(alpha=1/length, adjust=False, min_periods=length).mean()
-    rs = avg_gain/avg_loss
-    df['rsi'] = 100- (100/(1+rs))
+    avg_gain = _by(df, gain, lambda s: s.ewm(alpha=1 / length, adjust=False, min_periods=length).mean())
+    avg_loss = _by(df, loss, lambda s: s.ewm(alpha=1 / length, adjust=False, min_periods=length).mean())
+    rs = avg_gain / avg_loss
+    df["rsi"] = (100 - 100 / (1 + rs)) / 100
     return df
 
-def MACD(df: pd.DataFrame, signal: int = 9, short: int = 12, long: int = 26):
-    ema_short = (df.groupby('Name')['Close']
-                        .ewm(span=short).mean()
-                        .reset_index(level=0, drop=True))
-    ema_long = (df.groupby('Name')['Close']
-                            .ewm(span=long).mean()
-                            .reset_index(level=0, drop=True))
-    df["macd_line"] = ema_short - ema_long
-    signal_line = (df.groupby('Name')["macd_line"]
-                        .ewm(span=signal).mean()
-                        .reset_index(level=0, drop=True))
 
-    df["macd_hist"] = df["macd_line"] - signal_line
+def MACD(df: pd.DataFrame, signal: int = 9, short: int = 12, long: int = 26) -> pd.DataFrame:
+    ema_s = _by(df, df["Close"], lambda s: s.ewm(span=short, adjust=False).mean())
+    ema_l = _by(df, df["Close"], lambda s: s.ewm(span=long, adjust=False).mean())
+    macd_raw = ema_s - ema_l
+    sig = _by(df, macd_raw, lambda s: s.ewm(span=signal, adjust=False).mean())
+    df["macd_line"] = macd_raw / df["Close"]
+    df["macd_hist"] = (macd_raw - sig) / df["Close"]
     return df
 
-def PERCENTAGE_K(df:pd.DataFrame, length:int=14):
-    minK = df.groupby('Name').rolling(length)['Close'].min()
-    maxK = df.groupby('Name').rolling(length)['Close'].max()
-    df["%K"] = ((df['Close']-minK) / (maxK-minK)) * 100
+
+def PERCENTAGE_K(df: pd.DataFrame, length: int = 14) -> pd.DataFrame:
+    low_min = _by(df, df["Low"], lambda s: s.rolling(length).min())
+    high_max = _by(df, df["High"], lambda s: s.rolling(length).max())
+    df["stoch_k"] = _safe((df["Close"] - low_min) / (high_max - low_min))      # 0..1
     return df
 
-def ROC(df: pd.DataFrame, length: int = 10):
-    close_shifted = df.groupby('Name')['Close'].transform(lambda s: s.shift(-length))
-    close_shifted_2x = df.groupby('Name')['Close'].transform(lambda s: s.shift(-length * 2))
-    df[f'roc_{length}'] = 100 * ((df['Close'] - close_shifted) / close_shifted)
-    df[f'roc_{length * 2}'] = 100 * ((df['Close'] - close_shifted_2x) / close_shifted_2x)
+
+def ROC(df: pd.DataFrame, length: int = 10) -> pd.DataFrame:
+    for n in (length, length * 2):
+        past = df.groupby("Name")["Close"].shift(n)                            # past, not future
+        df[f"roc_{n}"] = df["Close"] / past - 1
     return df
+
 
 ########################
 # Volatility Indicators
 ########################
 
 def ATR_PRICE(df: pd.DataFrame, length: int = 14) -> pd.DataFrame:
-    h, l, c = df["High"], df["Low"], df["Close"]
-    prev_c = c.shift(1)
-    tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-
-    atr = (df.groupby("Name")
-           .apply(lambda g: pd.Series(
-               pd.concat([
-                   g["High"] - g["Low"],
-                   (g["High"] - g["Close"].shift(1)).abs(),
-                   (g["Low"] - g["Close"].shift(1)).abs()
-               ], axis=1).max(axis=1)
-               .ewm(alpha=1/length, adjust=False, min_periods=length).mean(),
-               index=g.index))
-           .reset_index(level=0, drop=True))
-
+    prev_c = df.groupby("Name")["Close"].shift(1)
+    tr = pd.concat([df["High"] - df["Low"],
+                    (df["High"] - prev_c).abs(),
+                    (df["Low"] - prev_c).abs()], axis=1).max(axis=1)
+    atr = _by(df, tr, lambda s: s.ewm(alpha=1 / length, adjust=False, min_periods=length).mean())
     df["atr_price"] = atr / df["Close"]
     return df
 
 
-def BOLLINGER_PCTB(df: pd.DataFrame, length: int = 20, num_std: float = 2.0) -> pd.DataFrame:
-    mid = (df.groupby("Name")["Close"].rolling(window=length).mean()
-            .reset_index(level=0, drop=True))
-    std = (df.groupby("Name")["Close"].rolling(window=length).std()
-           .reset_index(level=0, drop=True))
-
-    upper = mid + num_std * std
-    lower = mid - num_std * std
-
-    df["bollinger_pctb"] = (df["Close"] - lower) / (upper - lower)
-    return df
-
-
-def BOLLINGER_BANDS(df: pd.DataFrame, number: int = 12, numberstd: int = 1) -> pd.DataFrame:
-    df[f"bollinger_middle"] = (df.groupby("Name")["Close"]
-        .rolling(window=number)
-        .sum()
-        .reset_index(level=0, drop=True) / number)
-    std = (df.groupby("Name")["Close"]
-        .rolling(window=number)
-        .std(ddof=0))
-    df[f"bollinger_low"] = df[f"bollinger_middle"] - numberstd*std
-    df[f"bollinger_high"] = df[f"bollinger_middle"] + numberstd*std
+def BOLLINGER(df: pd.DataFrame, length: int = 20, num_std: float = 2.0) -> pd.DataFrame:
+    mid = _by(df, df["Close"], lambda s: s.rolling(length).mean())
+    std = _by(df, df["Close"], lambda s: s.rolling(length).std(ddof=0))
+    upper, lower = mid + num_std * std, mid - num_std * std
+    df["bollinger_pctb"] = _safe((df["Close"] - lower) / (upper - lower))
+    df["bollinger_bw"] = _safe((upper - lower) / mid)
     return df
 
 
 def REALIZED_VOLATILITY(df: pd.DataFrame, length: int = 20) -> pd.DataFrame:
-    returns = df.groupby("Name")["Close"].pct_change()
-    df["realized_vol"] = (
-        returns
-        .rolling(window=length)
-        .std(ddof=0)
-        .reset_index(level=0, drop=True)
-    )
+    ret = df["Close"] / df.groupby("Name")["Close"].shift(1) - 1
+    df["realized_vol"] = _by(df, ret, lambda s: s.rolling(length).std(ddof=0))
     return df
 
+
 ###################
-# VOLUME Indicators
+# Volume Indicators
 ###################
 
 def VOLUME_ZSCORE(df: pd.DataFrame, length: int = 20) -> pd.DataFrame:
-    vol_mean = (
-        df.groupby("Name")["Volume"]
-        .rolling(window=length)
-        .mean()
-        .reset_index(level=0, drop=True)
-    )
-    vol_std = (
-        df.groupby("Name")["Volume"]
-        .rolling(window=length)
-        .std(ddof=0)
-        .reset_index(level=0, drop=True)
-    )
-    df["volume_zscore"] = (df["Volume"] - vol_mean) / vol_std
-    return df
-
-
-def MFI(df: pd.DataFrame, length: int = 14) -> pd.DataFrame:
-    tp_change = df.groupby("Name")["Close"].apply(lambda s: (s + (s.shift(1))) / 2) # Simplified: usually TP is just shifted
-    tp = (df["High"] + df["Low"] + df["Close"]) / 3
-    
-    tp_change = tp - tp.shift(1)
-    pos_flow = np.where(tp_change > 0, tp_change * df["Volume"], 0)
-    neg_flow = np.where(tp_change < 0, tp_change * df["Volume"], 0)
-    
-    pos_flow = df.groupby("Name").apply(lambda g: pd.Series(g["Volume"] * np.where(g["Close"] - g["Close"].shift(1) > 0, g["Close"] - g["Close"].shift(1), 0), index=g.index))
-    neg_flow = df.groupby("Name").apply(lambda g: pd.Series(g["Volume"] * np.where(g["Close"] - g["Close"].shift(1) < 0, g["Close"] - g["Close"].shift(1), 0), index=g.index))
-    tp = (df["High"] + df["Low"] + df["Close"]) / 3
-    tp_change = df.groupby("Name")["Close"].diff()
-    
-    tp_prev = tp.shift(1)
-    tp_diff = tp - tp_prev
-    
-    pos_flow = np.where(tp_diff > 0, tp * df["Volume"], 0)
-    neg_flow = np.where(tp_diff < 0, -tp * df["Volume"], 0) 
-   
-    pos_flow = df.groupby("Name").apply(lambda g: 
-        pd.Series(np.where(g["Close"] > g["Close"].shift(1), 
-                           (g["High"] + g["Low"] + g["Close"]) / 3 * g["Volume"], 0), 
-                  index=g.index)
-    )
-    neg_flow = df.groupby("Name").apply(lambda g: 
-        pd.Series(np.where(g["Close"] < g["Close"].shift(1), 
-                           (g["High"] + g["Low"] + g["Close"]) / 3 * g["Volume"], 0), 
-                  index=g.index)
-    )
-    
-    avg_pos = (df.groupby("Name")["Volume"].transform(lambda s: s) * 0) # Placeholder
-    # Corrected calculation:
-    pos_flow = df.groupby("Name").apply(lambda g: 
-        pd.Series(np.where(g["Close"] > g["Close"].shift(1), 
-                           ((g["High"] + g["Low"] + g["Close"]) / 3) * g["Volume"], 0), 
-                  index=g.index)
-    )
-    neg_flow = df.groupby("Name").apply(lambda g: 
-        pd.Series(np.where(g["Close"] < g["Close"].shift(1), 
-                           ((g["High"] + g["Low"] + g["Close"]) / 3) * g["Volume"], 0), 
-                  index=g.index)
-    )
-    
-    avg_pos = pos_flow.rolling(window=length).sum()
-    avg_neg = neg_flow.rolling(window=length).sum()
-    
-    mf = avg_pos / (avg_pos + avg_neg)
-    df["mfi"] = 100 - (100 / (1 + mf))
+    mean = _by(df, df["Volume"], lambda s: s.rolling(length).mean())
+    std = _by(df, df["Volume"], lambda s: s.rolling(length).std(ddof=0))
+    df["volume_zscore"] = _safe((df["Volume"] - mean) / std)
     return df
 
 
 def MFI(df: pd.DataFrame, length: int = 14) -> pd.DataFrame:
     tp = (df["High"] + df["Low"] + df["Close"]) / 3
-    tp_change = df.groupby("Name")["Close"].diff()
-    
-    # Positive Money Flow
-    pos_flow = np.where(tp_change > 0, tp * df["Volume"], 0)
-    # Negative Money Flow
-    neg_flow = np.where(tp_change < 0, tp * df["Volume"], 0)
-    
-    pos_flow = pd.Series(pos_flow, index=df.index)
-    neg_flow = pd.Series(neg_flow, index=df.index)
-    
-    # Groupby rolling sum
-    avg_pos = (
-        df.groupby("Name").apply(lambda g: pd.Series(
-            np.where(g["Close"] > g["Close"].shift(1), 
-                     ((g["High"] + g["Low"] + g["Close"]) / 3) * g["Volume"], 0), 
-            index=g.index
-        ).rolling(window=length).sum())
-        .reset_index(level=0, drop=True)
-    )
-    
-    avg_neg = (
-        df.groupby("Name").apply(lambda g: pd.Series(
-            np.where(g["Close"] < g["Close"].shift(1), 
-                     ((g["High"] + g["Low"] + g["Close"]) / 3) * g["Volume"], 0), 
-            index=g.index
-        ).rolling(window=length).sum())
-        .reset_index(level=0, drop=True)
-    )
-    
-    mf = avg_pos / (avg_pos + avg_neg)
-    df["mfi"] = 100 - (100 / (1 + mf))
+    flow = tp * df["Volume"]
+    tp_diff = tp.groupby(df["Name"]).diff()
+    pos = pd.Series(np.where(tp_diff > 0, flow, 0.0), index=df.index)
+    neg = pd.Series(np.where(tp_diff < 0, flow, 0.0), index=df.index)
+    pos_sum = _by(df, pos, lambda s: s.rolling(length).sum())
+    neg_sum = _by(df, neg, lambda s: s.rolling(length).sum())
+    df["mfi"] = _safe(pos_sum / (pos_sum + neg_sum))                           # 0..1
     return df
-
 
 
 def CMF(df: pd.DataFrame, length: int = 20) -> pd.DataFrame:
-    close_diff = df.groupby("Name")["Close"].diff()
-    up_vol = np.where(close_diff > 0, df["Volume"], 0)
-    down_vol = np.where(close_diff < 0, df["Volume"], 0)
-    
-    up_vol = pd.Series(up_vol, index=df.index)
-    down_vol = pd.Series(down_vol, index=df.index)
-    
-    # Rolling sums per group
-    sum_up = (
-        df.groupby("Name").apply(lambda g: pd.Series(
-            np.where(g["Close"] > g["Close"].shift(1), g["Volume"], 0), 
-            index=g.index
-        ).rolling(window=length).sum())
-        .reset_index(level=0, drop=True)
-    )
-    
-    sum_down = (
-        df.groupby("Name").apply(lambda g: pd.Series(
-            np.where(g["Close"] < g["Close"].shift(1), g["Volume"], 0), 
-            index=g.index
-        ).rolling(window=length).sum())
-        .reset_index(level=0, drop=True)
-    )
-    
-    cmf = 100 * (sum_up - sum_down) / (sum_up + sum_down)
-    df["cmf"] = cmf
+    rng = (df["High"] - df["Low"]).replace(0, np.nan)
+    mfm = ((df["Close"] - df["Low"]) - (df["High"] - df["Close"])) / rng       # -1..1
+    mfv = (mfm * df["Volume"]).fillna(0)
+    num = _by(df, mfv, lambda s: s.rolling(length).sum())
+    den = _by(df, df["Volume"], lambda s: s.rolling(length).sum())
+    df["cmf"] = _safe(num / den)                                               # -1..1
     return df
+
 
 ##########################
 # PRICE ACTION Indicators
 ##########################
 
 def LOG_RETURN(df: pd.DataFrame) -> pd.DataFrame:
-    df["log_return"] = df.groupby("Name")["Close"].apply(lambda s: np.log(s / s.shift(1)))
+    df["log_return"] = np.log(df["Close"] / df.groupby("Name")["Close"].shift(1))
     return df
+
 
 def CANDLE_BODY_RANGE(df: pd.DataFrame) -> pd.DataFrame:
-    body = df["Close"] - df["Open"]
-    range_ = df["High"] - df["Low"]
-    df["candle_body_range"] = body / range_
+    rng = (df["High"] - df["Low"]).replace(0, np.nan)
+    df["candle_body_range"] = (df["Close"] - df["Open"]) / rng
     return df
 
+
 def DISTANCE_52W_HIGH(df: pd.DataFrame, window: int = 252) -> pd.DataFrame:
-    max_close = (
-        df.groupby("Name")["Close"]
-        .rolling(window=window)
-        .max()
-        .reset_index(level=0, drop=True)
-    )
+    max_close = _by(df, df["Close"], lambda s: s.rolling(window).max())
     df["dist_52w_high"] = df["Close"] / max_close - 1
     return df
+
+#########################################
+# data train val test splitting functions
+#########################################
