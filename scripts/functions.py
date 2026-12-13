@@ -59,7 +59,6 @@ def EMA_RATIO(df: pd.DataFrame, short: int = 12, long: int = 26) -> pd.DataFrame
     df["ema_ratio"] = e_s / e_l - 1
     return df
 
-
 def ADX(df: pd.DataFrame, length: int = 14, group_col: str = "Name") -> pd.DataFrame:
     def _adx_single(g: pd.DataFrame) -> pd.DataFrame:
         h, l, c = g["High"], g["Low"], g["Close"]
@@ -81,7 +80,6 @@ def ADX(df: pd.DataFrame, length: int = 14, group_col: str = "Name") -> pd.DataF
     df[["adx", "adx_dir"]] = res
     return df
 
-
 def AROON(df: pd.DataFrame, length: int = 25) -> pd.DataFrame:
     # position of the highest / lowest close inside the window (0 = oldest, length-1 = today)
     pos_max = _by(df, df["Close"], lambda s: s.rolling(length).apply(np.argmax, raw=True))
@@ -90,7 +88,6 @@ def AROON(df: pd.DataFrame, length: int = 25) -> pd.DataFrame:
     df["aroon_down"] = (pos_min + 1) / length      # 1.0 = new low today
     df["aroon_osc"] = df["aroon_up"] - df["aroon_down"]
     return df
-
 
 ######################
 # Momentum Indicators
@@ -130,7 +127,6 @@ def ROC(df: pd.DataFrame, length: int = 10) -> pd.DataFrame:
         df[f"roc_{n}"] = df["Close"] / past - 1
     return df
 
-
 ########################
 # Volatility Indicators
 ########################
@@ -158,7 +154,6 @@ def REALIZED_VOLATILITY(df: pd.DataFrame, length: int = 20) -> pd.DataFrame:
     ret = df["Close"] / df.groupby("Name")["Close"].shift(1) - 1
     df["realized_vol"] = _by(df, ret, lambda s: s.rolling(length).std(ddof=0))
     return df
-
 
 ###################
 # Volume Indicators
@@ -192,7 +187,6 @@ def CMF(df: pd.DataFrame, length: int = 20) -> pd.DataFrame:
     df["cmf"] = _safe(num / den)                                               # -1..1
     return df
 
-
 ##########################
 # PRICE ACTION Indicators
 ##########################
@@ -213,6 +207,41 @@ def DISTANCE_52W_HIGH(df: pd.DataFrame, window: int = 252) -> pd.DataFrame:
     df["dist_52w_high"] = df["Close"] / max_close - 1
     return df
 
-#########################################
-# data train val test splitting functions
-#########################################
+####################################################
+# data train val test splitting functions and labels
+####################################################
+
+def data_split(df: pd.DataFrame, ratios: list = [0.7, 0.15, 0.15], train_start: str = "2012-01-03", days_max: int = 10000000000000000000):
+    if train_start:
+        df["Date"] = pd.to_datetime(df["Date"])
+        train_start_dt = pd.to_datetime(train_start)
+        df = df[df["Date"] >= train_start_dt].reset_index(drop=True)
+    
+    days = days_max if days_max < 1000000000000000000 else int((pd.to_datetime(df['Date'].max()) - pd.to_datetime(df['Date'].min())).days)
+    days_train = int(ratios[0] * days)
+    days_val = int(ratios[1] * days)
+    
+    train_end_dt = pd.to_datetime(train_start) + pd.Timedelta(days=days_train)
+    val_end_dt = train_end_dt + pd.Timedelta(days=days_val)
+    
+    df_train = df[df["Date"] < train_end_dt]
+    df_val = df[(df["Date"] >= train_end_dt) & (df["Date"] < val_end_dt)]
+    df_test = df[df["Date"] >= val_end_dt]
+    
+    return df_train, df_val, df_test
+
+def create_labels(df: pd.DataFrame, horizon: int = 5, vol_len: int = 20, k: float = 0.5) -> pd.DataFrame:
+    close_g = df.groupby("Name")["Close"]
+    fwd_ret = close_g.shift(-horizon) / df["Close"] - 1                  
+
+    daily_ret = df["Close"] / close_g.shift(1) - 1
+    daily_vol = daily_ret.groupby(df["Name"]).transform(lambda s: s.rolling(vol_len).std())  # past only
+
+    df["fwd_ret"] = fwd_ret
+    df["strength"] = (fwd_ret / (daily_vol * np.sqrt(horizon))).clip(-3, 3)
+    df["label"] = np.select([df["strength"] > k, df["strength"] < -k], [2, 0], default=1)  # 0 sell, 1 hold, 2 buy
+    df["label"] = df["label"].round().astype(int)
+    df.loc[df["strength"].isna(), "label"] = np.nan                      # last `horizon` rows, warm-up rows
+    return df
+
+

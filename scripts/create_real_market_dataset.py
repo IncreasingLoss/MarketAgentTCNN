@@ -19,8 +19,8 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 # 6 years of data (approx 1500 trading days) 
 # Ensures enough history for the 300-day warmup + training cycles.
-START_DATE = "2015-01-01"
-END_DATE = "2025-01-01"
+START_DATE = "2012-01-01"
+END_DATE = "2025-12-01"
 
 # ==============================================================================
 # 2. CURATED TICKER UNIVERSE (~200 Tickers)
@@ -108,9 +108,9 @@ TICKER_UNIVERSE = {
     ],
 }
 
+
 # Flatten the dictionary into a single list
 TICKERS = [ticker for category, tickers in TICKER_UNIVERSE.items() for ticker in tickers]
-
 # ==============================================================================
 # 3. DOWNLOAD & CLEANING LOGIC
 # ==============================================================================
