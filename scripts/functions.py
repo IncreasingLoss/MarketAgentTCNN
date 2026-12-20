@@ -201,7 +201,6 @@ def CANDLE_BODY_RANGE(df: pd.DataFrame) -> pd.DataFrame:
     df["candle_body_range"] = (df["Close"] - df["Open"]) / rng
     return df
 
-
 def DISTANCE_52W_HIGH(df: pd.DataFrame, window: int = 252) -> pd.DataFrame:
     max_close = _by(df, df["Close"], lambda s: s.rolling(window).max())
     df["dist_52w_high"] = df["Close"] / max_close - 1
@@ -211,23 +210,21 @@ def DISTANCE_52W_HIGH(df: pd.DataFrame, window: int = 252) -> pd.DataFrame:
 # data train val test splitting functions and labels
 ####################################################
 
-def data_split(df: pd.DataFrame, ratios: list = [0.7, 0.15, 0.15], train_start: str = "2012-01-03", days_max: int = 10000000000000000000):
+def data_split(df, ratios=(0.7, 0.15, 0.15), train_start=None, skip_days=7):
+    df = df.copy()
+    df["Date"] = pd.to_datetime(df["Date"])
     if train_start:
-        df["Date"] = pd.to_datetime(df["Date"])
-        train_start_dt = pd.to_datetime(train_start)
-        df = df[df["Date"] >= train_start_dt].reset_index(drop=True)
-    
-    days = days_max if days_max < 1000000000000000000 else int((pd.to_datetime(df['Date'].max()) - pd.to_datetime(df['Date'].min())).days)
-    days_train = int(ratios[0] * days)
-    days_val = int(ratios[1] * days)
-    
-    train_end_dt = pd.to_datetime(train_start) + pd.Timedelta(days=days_train)
-    val_end_dt = train_end_dt + pd.Timedelta(days=days_val)
-    
-    df_train = df[df["Date"] < train_end_dt]
-    df_val = df[(df["Date"] >= train_end_dt) & (df["Date"] < val_end_dt)]
-    df_test = df[df["Date"] >= val_end_dt]
-    
+        df = df[df["Date"] >= pd.to_datetime(train_start)]
+
+    start, end = df["Date"].min(), df["Date"].max()
+    total = (end - start).days
+    train_end = start + pd.Timedelta(days=int(ratios[0] * total))
+    val_end = train_end + pd.Timedelta(days=int(ratios[1] * total))
+    skip = pd.Timedelta(days=skip_days)
+
+    df_train = df[df["Date"] < train_end - skip]                            # purge end of train
+    df_val = df[(df["Date"] >= train_end) & (df["Date"] < val_end - skip)]  # purge end of val
+    df_test = df[df["Date"] >= val_end]
     return df_train, df_val, df_test
 
 def create_labels(df: pd.DataFrame, horizon: int = 5, vol_len: int = 20, k: float = 0.5) -> pd.DataFrame:
