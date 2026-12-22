@@ -241,4 +241,35 @@ def create_labels(df: pd.DataFrame, horizon: int = 5, vol_len: int = 20, k: floa
     df.loc[df["strength"].isna(), "label"] = np.nan                      # last `horizon` rows, warm-up rows
     return df
 
+######################################################
+# pytorch setup
+######################################################
+import torch 
+def balanced_accuracy(preds, labels, num_classes=3):
+    recalls = []
+    for c in range(num_classes):
+        mask = labels == c
+        if mask.any():                                    # skip classes missing from this set
+            recalls.append((preds[mask] == c).float().mean())
+    return torch.stack(recalls).mean().item()
 
+def fit_zscore(df_train, features):
+    mu = df_train[features].mean()
+    sd = df_train[features].std() + 1e-8
+    return mu, sd
+
+def apply_zscore(df, features, mu, sd, clip=5.0):
+    df = df.copy()
+    df[features] = ((df[features] - mu) / sd).clip(-clip, clip)
+    return df
+
+FEATURE_COLS = [
+    "sma_shorter_ratio", "sma_short_ratio", "sma_long_ratio", "ema_ratio",
+    "adx", "adx_dir",
+    "aroon_up", "aroon_down", "aroon_osc",
+    "rsi", "macd_line", "macd_hist", "stoch_k",
+    "roc_10", "roc_20",
+    "atr_price", "bollinger_pctb", "bollinger_bw", "realized_vol",
+    "volume_zscore", "mfi", "cmf",
+    "log_return", "candle_body_range",
+]
